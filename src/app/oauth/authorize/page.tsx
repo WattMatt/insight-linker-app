@@ -15,7 +15,7 @@ type Check =
   | { kind: "redirect"; redirect_to: string };
 
 const SCOPE_TEXT: Record<string, string> = {
-  "fortress.read": "Read Fortress sites, COC records, verdicts, KPIs and saved reports",
+  "fortress.read": "Read Fortress sites, COC records, verdicts, KPIs and saved reports; for other clients' sites, read site lists, meter numbers and saved reports only",
   "fortress.write": "Sign off verdicts, replace COC rows and regenerate reports (each write needs a dry run first)",
   offline_access: "Stay connected (refresh tokens)",
 };

@@ -5,7 +5,8 @@ verdicts in Insight Linker (WM Compliance) without a browser.
 
 - **Scope:** COC certificate rows (`coc_certificates`) and their verdicts, for sites of the
   `Fortress_Fund` client only. Every site-scoped call checks the site's client first.
-- **Out of scope:** asset registers, other clients, Building Ops data.
+- **Out of scope:** asset registers, other clients, Building Ops data. (The remote server has read-only
+  exceptions for other clients' sites, listed under "Other clients' sites" below.)
 - **June 2026 import batches are read-only.** They show up in reads, but this server never updates
   or supersedes their rows.
 
@@ -18,6 +19,26 @@ reuses `src/core.mjs`, `src/tools.mjs` and `src/store.mjs` (the store takes an i
 client that acts as the signed-in staff user; snapshots and the write log go to the
 `mcp_fortress_snapshots` / `mcp_audit_log` tables instead of local files). `json_path` is refused
 remotely. Migration: `supabase/migrations/20261027140000_mcp_remote_oauth.sql`.
+
+### Other clients' sites (remote server, read-only)
+
+The remote server can also read sites of clients other than `Fortress_Fund`, as far as the signed-in
+staff user's own row-level security allows. These tools go through `store.readableSite()`:
+
+| Tool | What it returns |
+|---|---|
+| `list_clients()` | Clients the user can see, with their number of sites |
+| `list_client_sites(client, filter?)` | A client's sites (client by name, part of it, or id): shops, shops with a meter number, inspections |
+| `get_site_meters(site_id)` | Meter numbers per shop or board, per inspection meter row (board, shop, serial, CT ratio, breaker size) and in the asset register, plus the distinct meter numbers |
+| `list_site_reports(site_id)`, `get_report(file_id)` | Saved site and inspection reports of any visible site |
+
+Every COC, verdict, portal and write tool still calls `store.fortressSite()` and refuses a site of any
+other client. Nothing is written to another client's site.
+
+For a connected client that holds a cached tool list (so the three new tool names are not visible to
+it): `list_sites(filter="client:")` lists the clients, `list_sites(filter="client:<name or id>")` lists a
+client's sites, and `get_site(site_id)` on another client's site returns the same view as
+`get_site_meters`.
 
 ## How writes work
 
