@@ -10,7 +10,7 @@ import { storeFor } from "../../../mcp-fortress/src/store.mjs";
 import { createTools } from "../../../mcp-fortress/src/tools.mjs";
 import { verifyAccessToken } from "./oauthCore";
 import { resourceOf, wwwAuthenticate } from "./oauthHandlers";
-import { createFortressTools, type AuthFacts, type PortalOpts } from "./fortressTools";
+import { createFortressTools, parseSitesFilter, type AuthFacts, type PortalOpts } from "./fortressTools";
 import { REPORT_KINDS, regenerateInBrowser, savedSince, type ReportKind } from "./regenerate";
 import { cleanEnv, mintUserJwt, originOf, rolesAreStaff, serviceClient, supabaseUrl, userClient, userRoles } from "./serverDeps";
 
@@ -141,6 +141,8 @@ export async function handleMcp(req: Request): Promise<Response> {
     });
 
   const siteId = z.string().uuid().describe("sites.id of a Fortress_Fund site (see list_fortress_sites)");
+  // Read-only tools that work on any client's site (store.readableSite): the caller's own row-level security decides what is visible.
+  const anySiteId = z.string().uuid().describe("sites.id of any site you can see: a Fortress_Fund site (list_fortress_sites) or another client's site (list_client_sites)");
   // Connected clients cache a tool list. A parameter added after a client connected reaches this server
   // as a string (the client does not know its type), so the late-added flags accept "true"/"false" too.
   const signOpt = (c: unknown, key: string): boolean => {
@@ -153,9 +155,16 @@ export async function handleMcp(req: Request): Promise<Response> {
   const emailList = (v: string) => v.split(/[,;\s]+/).map((e) => e.trim()).filter(Boolean);
   const verdicts = z.union([z.string(), z.record(z.any())]).describe("verdicts.json content (object or text)");
 
-  tool("list_sites", "List Fortress_Fund sites, optionally filtered by name.", { filter: z.string().optional() }, base.list_sites);
-  tool("get_site", "One Fortress site with its COC row counts and import batches (June 2026 batches marked read-only). Optional portal_emails (comma-separated addresses, e.g. a mail's To and CC) adds portal: which of them can open the site's client-portal page, the portal URL and share links (Admin).",
-    { site_id: siteId, portal_emails: z.string().optional(),
+  // The "client:" forms and get_site on another client's site exist so a connected client holding a cached
+  // tool list can reach the cross-client read tools (list_clients, list_client_sites, get_site_meters).
+  tool("list_sites", "List Fortress_Fund sites, optionally filtered by name. filter=\"client:\" lists every client you can see instead (same as list_clients); filter=\"client:<name, part of it, or id>\" lists that client's sites (same as list_client_sites). Other clients' sites are read-only.",
+    { filter: z.string().optional() },
+    async ({ filter }: { filter?: string }) => {
+      const f = parseSitesFilter(filter);
+      return f.kind === "clients" ? extra.list_clients() : f.kind === "client" ? extra.list_client_sites({ client: f.client }) : base.list_sites({ filter: f.filter });
+    });
+  tool("get_site", "One Fortress site with its COC row counts and import batches (June 2026 batches marked read-only). Optional portal_emails (comma-separated addresses, e.g. a mail's To and CC) adds portal: which of them can open the site's client-portal page, the portal URL and share links (Admin). For a site of another client it returns the read-only meter view instead (same as get_site_meters): client, shops, meter numbers per shop, per inspection meter row and in the asset register.",
+    { site_id: anySiteId, portal_emails: z.string().optional(),
       coc_required: z.string().optional().describe("\"all\" or a comma-separated list of shop names: runs set_coc_required for this site instead (dry run unless coc_required_apply=true with coc_required_confirm_token)"),
       coc_required_apply: flag, coc_required_confirm_token: z.string().optional() },
     async ({ site_id, portal_emails, coc_required, coc_required_apply, coc_required_confirm_token }: { site_id: string; portal_emails?: string; coc_required?: string; coc_required_apply?: boolean; coc_required_confirm_token?: string }) => {
@@ -163,6 +172,8 @@ export async function handleMcp(req: Request): Promise<Response> {
         const shops = coc_required.trim().toLowerCase() === "all" ? undefined : coc_required.split(/\s*,\s*/).filter(Boolean);
         return extra.set_coc_required({ site_id, shops, dry_run: coc_required_apply !== true, confirm_token: coc_required_confirm_token });
       }
+      // Another client's site: read-only meter view. COC counts, the portal and every write stay Fortress-only.
+      if ((await store.readableSite(site_id)).client_id !== store.client.id) return extra.get_site_meters({ site_id });
       const site = await base.get_site({ site_id });
       if (!portal_emails?.trim()) return site;
       const [access, links] = await Promise.all([extra.check_portal_access({ site_id, emails: emailList(portal_emails) }), extra.get_portal_links({ site_id })]);
@@ -246,8 +257,13 @@ export async function handleMcp(req: Request): Promise<Response> {
   tool("create_subsections", "Add shops (subsections) to a Fortress site, flagged COC-required, e.g. from the client's tenant schedule: array (or JSON string) of {name, tenant_name, shop_number, meter_serial_number}. Names the site already has (case-insensitive) are skipped; no deletes or renames. dry_run=true (default) lists what would be created and returns a confirm token; dry_run=false applies it, snapshot first (fortress.write + Admin).",
     { site_id: siteId, subsections: z.any().describe("array (or JSON string) of {name, tenant_name?, shop_number?, meter_serial_number?}"), dry_run: z.boolean().optional(), confirm_token: z.string().optional() },
     extra.create_subsections, { writeWhen: (a) => a?.dry_run === false });
-  tool("list_site_reports", "Saved reports for a site (site reports and inspection reports): kind, date, file_id.", { site_id: siteId }, extra.list_site_reports);
-  tool("get_report", "A saved report: 15-minute signed download URL plus the PDF's extracted text.", { file_id: z.string().describe("file_id from list_site_reports") }, extra.get_report);
+  tool("list_site_reports", "Saved reports for a site (site reports and inspection reports): kind, date, file_id. Any site you can see, Fortress or another client's.", { site_id: anySiteId }, extra.list_site_reports);
+  tool("get_report", "A saved report: 15-minute signed download URL plus the PDF's extracted text. Any site you can see, Fortress or another client's.", { file_id: z.string().describe("file_id from list_site_reports") }, extra.get_report);
+  tool("list_clients", "Every client you can see, with its number of sites. Only Fortress_Fund sites take the COC, verdict, portal and write tools; sites of other clients are read-only.", {}, extra.list_clients);
+  tool("list_client_sites", "Sites of one client, any client you can see: id, name, address, site type, supply authority, shops, shops with a meter number, inspections. Read-only.",
+    { client: z.string().describe("client name, part of it, or clients.id (see list_clients); case, spaces, _ and - do not matter"), filter: z.string().optional().describe("part of a site name") }, extra.list_client_sites);
+  tool("get_site_meters", "Meter numbers recorded for a site, any site you can see: per shop or board (subsection), per meter row of each inspection (board, shop, serial, CT ratio, breaker size) and in the imported asset register, plus the distinct meter numbers and where each was recorded. Read-only.",
+    { site_id: anySiteId }, extra.get_site_meters);
   tool("sign_off_verdicts", "Sign off a site's proposed COC verdicts with the judgement policy (final verdict = verdict_alt), same rules as the 27 Oct 2026 run: differing older final verdicts, June 2026 rows and rows linked to another shop are held. dry_run=true (default) returns counts and a confirm token; dry_run=false applies it (fortress.write + Admin).",
     { site_id: siteId, policy: z.literal("judgement").optional(), dry_run: z.boolean().optional(), confirm_token: z.string().optional(),
       override_older_finals: flag.describe("true = the October judgement verdict wins over a differing older final verdict (ruling 27 Oct 2026); June 2026 and other-shop holds stay"),

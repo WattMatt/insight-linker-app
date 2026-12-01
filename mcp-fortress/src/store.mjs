@@ -70,6 +70,22 @@ export class Store {
     return site;
   }
 
+  /**
+   * Any site this user can see, whatever its client (row-level security decides what that is).
+   * For READ-ONLY tools only: site lists, meter numbers and saved reports of other clients' sites.
+   * Every tool that writes, and every COC tool, keeps calling fortressSite().
+   */
+  async readableSite(siteId) {
+    const site = must(await this.sb.from("sites").select("id, name, address, client_id").eq("id", siteId).maybeSingle(), "sites");
+    if (!site) throw new Error(`site ${siteId} not found (or not visible to you)`);
+    return site;
+  }
+
+  /** Clients this user can see (row-level security decides). Read-only. */
+  async listClients() {
+    return must(await this.sb.from("clients").select("id, name, company_name").order("name"), "clients");
+  }
+
   async batches(siteId) {
     return must(await this.sb.from("coc_import_batches").select("id, kind, created_at, source_label, certs_imported, counts").eq("site_id", siteId).order("created_at"), "coc_import_batches");
   }

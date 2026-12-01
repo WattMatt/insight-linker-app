@@ -1,12 +1,15 @@
 // The remote server's additional Fortress tools (the seven stdio tools live in mcp-fortress/src).
 // Every query runs on `sb`, a client acting as the calling staff user (RLS applies), and every
 // site-scoped tool first proves the site belongs to the Fortress client via store.fortressSite().
+// The exceptions are read-only and go through store.readableSite(): list_clients, list_client_sites,
+// get_site_meters, list_site_reports and get_report work on any site the caller can see under RLS.
+// No tool writes to a site of another client.
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { extractText, getDocumentProxy } from "unpdf";
 import { canonical, isJune2026, sha256 } from "../../../mcp-fortress/src/core.mjs";
 import type { Store } from "../../../mcp-fortress/src/store.mjs";
 import {
-  buildComparisonResults, buildInspectionMeterMatches, buildInspectionMeterRows, findUnregisteredMeters, summarizeResults,
+  buildComparisonResults, buildInspectionMeterMatches, buildInspectionMeterRows, findUnregisteredMeters, meterKey, summarizeResults,
   type AssetForComparison, type InspectionRecord, type SiteShop,
 } from "@/lib/assetVerification";
 import { buildCocReportModel, verdictKind } from "@/lib/siteCoc/cocReportModel";
@@ -146,6 +149,27 @@ export function parseNewSubsections(input: unknown): NewSubsection[] {
     return { name, tenant_name: opt(a.tenant_name), shop_number: opt(a.shop_number), meter_serial_number: opt(a.meter_serial_number) };
   });
 }
+
+/**
+ * list_sites `filter`, as a connected client with a cached tool list can still reach the cross-client
+ * read tools: "client:" (or "client:*") lists the clients, "client:<name or id>" lists that client's
+ * sites, anything else is a Fortress site-name filter as before.
+ */
+export type SitesFilter = { kind: "fortress"; filter?: string } | { kind: "clients" } | { kind: "client"; client: string };
+export function parseSitesFilter(filter: unknown): SitesFilter {
+  const f = typeof filter === "string" ? filter.trim() : "";
+  const m = /^clients?\s*:(.*)$/is.exec(f);
+  if (!m) return { kind: "fortress", filter: f || undefined };
+  const rest = m[1].trim();
+  return !rest || rest === "*" ? { kind: "clients" } : { kind: "client", client: rest };
+}
+
+/** Case, spacing, "_" and "-" do not matter when a client or site is named: "acme group" finds Acme_Group. */
+const loose = (v: unknown) => String(v ?? "").toLowerCase().replace(/[\s_-]+/g, " ").trim();
+const text = (v: unknown): string | null => {
+  const t = v == null ? "" : String(v).trim();
+  return t || null;
+};
 
 export const REPORT_CATEGORIES: Record<string, string> = {
   "Site Summary Reports": "site-summary",
@@ -993,6 +1017,114 @@ export function createFortressTools(sb: SupabaseClient, store: Store, opts: { to
       return { ...summary, written: result, snapshot: snap.path, log };
     },
 
+    /** Clients the caller can see, with site counts. Read-only. */
+    async list_clients() {
+      const [clients, sites] = await Promise.all([
+        store.listClients() as Promise<Row[]>,
+        all((f, t) => sb.from("sites").select("id, client_id").order("id").range(f, t), "sites"),
+      ]);
+      const n = new Map<string, number>();
+      for (const s of sites) n.set(s.client_id, (n.get(s.client_id) ?? 0) + 1);
+      return {
+        clients: clients.map((c) => ({ id: c.id, name: c.name, company_name: c.company_name ?? null, sites: n.get(c.id) ?? 0, access: c.id === store.client.id ? "all tools" : "read-only" })),
+        note: `Only ${store.client.name} sites take the COC, verdict, portal and write tools. Sites of other clients are read-only: list_client_sites, get_site_meters, list_site_reports, get_report.`,
+      };
+    },
+
+    /** Sites of one client the caller can see, named by id or by (part of) its name. Read-only. */
+    async list_client_sites({ client, filter }: { client: string; filter?: string }) {
+      const want = String(client ?? "").trim();
+      if (!want) throw new Error("client: give a client name (or part of it) or a clients.id; list_clients lists them");
+      const clients = (await store.listClients()) as Row[];
+      const matched = clients.filter((c) => c.id === want || loose(c.name).includes(loose(want)) || loose(c.company_name).includes(loose(want)));
+      if (!matched.length) throw new Error(`no client matches "${want}" (clients you can see: ${clients.map((c) => c.name).join(", ") || "none"})`);
+      const found = (await Promise.all(chunks(matched.map((c) => c.id)).map((c) => all((f, t) => sb.from("sites")
+        .select("id, name, address, client_id, site_type, supply_authority, nominated_max_demand").in("client_id", c).order("name").range(f, t), "sites")))).flat();
+      const sites = filter?.trim() ? found.filter((s) => loose(s.name).includes(loose(filter))) : found;
+      const ids = sites.map((s) => s.id);
+      const [subs, inspections] = await Promise.all([
+        Promise.all(chunks(ids).map((c) => all((f, t) => sb.from("subsections").select("site_id, meter_serial_number").in("site_id", c).is("deleted_at", null).order("id").range(f, t), "subsections"))).then((x) => x.flat()),
+        Promise.all(chunks(ids).map((c) => all((f, t) => sb.from("inspections").select("site_id").in("site_id", c).is("deleted_at", null).order("id").range(f, t), "inspections"))).then((x) => x.flat()),
+      ]);
+      const count = (rows: Row[], id: string, f: (r: Row) => boolean = () => true) => rows.filter((r) => r.site_id === id && f(r)).length;
+      const clientName = new Map(matched.map((c) => [c.id, c.name]));
+      return {
+        clients: matched.map((c) => ({ id: c.id, name: c.name, access: c.id === store.client.id ? "all tools" : "read-only" })),
+        sites: sites.map((s) => ({
+          id: s.id, name: String(s.name).trim(), address: s.address ?? null, client: clientName.get(s.client_id) ?? null,
+          site_type: s.site_type ?? null, supply_authority: s.supply_authority ?? null, nominated_max_demand: s.nominated_max_demand ?? null,
+          shops: count(subs, s.id), shops_with_meter_number: count(subs, s.id, (r) => !!meterKey(text(r.meter_serial_number))), inspections: count(inspections, s.id),
+        })),
+        note: "Read-only. get_site_meters(site_id) gives a site's meter numbers; list_site_reports(site_id) its saved reports.",
+      };
+    },
+
+    /**
+     * Meter numbers recorded for a site: on each shop/board (subsection), on each meter row of each
+     * inspection (json_data.tenants, the same rows the Asset Verification tab reads) and in the imported
+     * asset register. Any site the caller can see; read-only.
+     */
+    async get_site_meters({ site_id }: { site_id: string }) {
+      const site = await store.readableSite(site_id);
+      const [detail, client, subs, inspections, assets] = await Promise.all([
+        sb.from("sites").select("site_type, supply_authority, nominated_max_demand").eq("id", site.id).maybeSingle(),
+        sb.from("clients").select("id, name").eq("id", site.client_id).maybeSingle(),
+        all((f, t) => sb.from("subsections").select("id, name, tenant_name, shop_number, category, meter_serial_number, ct_ratio, metering_status, updated_at")
+          .eq("site_id", site.id).is("deleted_at", null).order("id").range(f, t), "subsections"),
+        all((f, t) => sb.from("inspections").select("id, title, subsection_id, inspection_date, status, inspector_name, json_data, updated_at")
+          .eq("site_id", site.id).is("deleted_at", null).not("json_data", "is", null).order("created_at", { ascending: false }).range(f, t), "inspections"),
+        all((f, t) => sb.from("site_assets").select("id, asset_category, premises_id, trade_as, tag, meter_serial_number, old_meter_serial_number, meter_type, ct_ratio, breaker_size, comments, updated_at")
+          .eq("site_id", site.id).order("id").range(f, t), "site_assets"),
+      ]);
+      const d = (must(detail, "sites") ?? {}) as Row;
+      const c = must(client, "clients") as Row | null;
+      const boardName = new Map(subs.map((s) => [s.id, s.name]));
+      const inspectionMeters = inspections.flatMap((i) => {
+        const tenants = (i.json_data as Row | null)?.tenants;
+        return (Array.isArray(tenants) ? tenants : []).filter((t: unknown) => t && typeof t === "object").map((t: Row) => ({
+          inspection_id: i.id, inspection: i.title, inspection_date: i.inspection_date ?? null, inspector: i.inspector_name ?? null,
+          board: i.subsection_id ? boardName.get(i.subsection_id) ?? null : null,
+          shop_name: text(t.shopName), shop_number: text(t.shopNumber), meter_serial_number: text(t.meterSerialNumber),
+          usable_serial: !!meterKey(text(t.meterSerialNumber)), ct_size_and_ratio: text(t.ctSizeAndRatio), breaker_size: text(t.breakerSize), has_meter_photo: !!t.meterImage,
+        }));
+      });
+      const meters = assets.filter((a) => a.asset_category === "electrical_meter");
+      // Distinct serials by the app's own match key, with where each was recorded.
+      const where = new Map<string, Set<string>>();
+      const note = (serial: unknown, source: string) => {
+        const k = meterKey(text(serial));
+        if (k) where.set(k, (where.get(k) ?? new Set<string>()).add(source));
+      };
+      for (const s of subs) note(s.meter_serial_number, "shop");
+      for (const m of inspectionMeters) note(m.meter_serial_number, "inspection");
+      for (const a of meters) { note(a.meter_serial_number, "register"); note(a.old_meter_serial_number, "register_old"); }
+      const latest = [...subs, ...inspections, ...assets].map((r) => r.updated_at).filter(Boolean).sort().pop() ?? null;
+      return {
+        site: {
+          id: site.id, name: String(site.name).trim(), address: site.address ?? null, client: c ? { id: c.id, name: c.name } : { id: site.client_id, name: null },
+          site_type: d.site_type ?? null, supply_authority: d.supply_authority ?? null, nominated_max_demand: d.nominated_max_demand ?? null,
+        },
+        read_only: site.client_id !== store.client.id,
+        counts: {
+          shops: subs.length, shops_with_meter_number: subs.filter((s) => !!meterKey(text(s.meter_serial_number))).length,
+          inspections_with_data: inspections.length, inspection_meter_rows: inspectionMeters.length, inspection_meter_rows_with_number: inspectionMeters.filter((m) => m.usable_serial).length,
+          register_meters: meters.length, register_rows_other_categories: assets.length - meters.length, distinct_meter_numbers: where.size,
+        },
+        shops: subs.map((s) => ({
+          subsection_id: s.id, name: s.name, tenant: s.tenant_name ?? null, shop_number: s.shop_number ?? null, category: s.category ?? null,
+          meter_serial_number: text(s.meter_serial_number), ct_ratio: text(s.ct_ratio), metering_status: s.metering_status ?? null,
+        })),
+        inspection_meters: inspectionMeters,
+        asset_register: meters.map((a) => ({
+          premises_id: a.premises_id, trade_as: a.trade_as ?? null, tag: a.tag ?? null, meter_serial_number: text(a.meter_serial_number),
+          old_meter_serial_number: text(a.old_meter_serial_number), meter_type: a.meter_type ?? null, ct_ratio: text(a.ct_ratio), breaker_size: text(a.breaker_size), comments: a.comments ?? null,
+        })),
+        distinct_meter_numbers: [...where.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([serial, sources]) => ({ serial, recorded_in: [...sources].sort() })),
+        data_as_of: { read_at: new Date().toISOString(), latest_update: latest },
+        note: "usable_serial is the app's own test (a value with digits that is not a placeholder). distinct_meter_numbers uses the app's match key: the first run of 6 or more digits, else the normalised value. Deleted shops and deleted inspections are left out.",
+      };
+    },
+
     async list_fortress_sites() {
       const sites = await all((f, t) => sb.from("sites").select("id, name, address, managing_agency_id, consultant_name, consultant_contact")
         .eq("client_id", store.client.id).order("name").range(f, t), "sites");
@@ -1089,7 +1221,7 @@ export function createFortressTools(sb: SupabaseClient, store: Store, opts: { to
     },
 
     async list_site_reports({ site_id }: { site_id: string }) {
-      await store.fortressSite(site_id);
+      await store.readableSite(site_id);
       const subs = await subsections(site_id);
       const shopName = new Map(subs.map((s) => [s.id, s.name]));
       const [siteDocs, subDocs] = await Promise.all([
@@ -1118,7 +1250,7 @@ export function createFortressTools(sb: SupabaseClient, store: Store, opts: { to
         siteId = (doc?.subsections as Row | null)?.site_id ?? null;
       }
       if (!doc || !siteId) throw new Error(`report ${file_id} not found (or not visible to you)`);
-      await store.fortressSite(siteId);
+      await store.readableSite(siteId);
       const path = storagePathFromUrl(doc.file_url);
       if (!path) throw new Error(`report ${file_id} is not a stored file`);
       const signed = must(await sb.storage.from("documents").createSignedUrl(path, 15 * 60), "storage") as { signedUrl: string };
